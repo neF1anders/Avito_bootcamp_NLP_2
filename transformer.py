@@ -8,6 +8,7 @@ import struct
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 import torch
@@ -22,6 +23,15 @@ from solve import SEED, Dataset, best_spans, calibrate, choose, report, save
 WORDS = re.compile(r"[^\W_]+|[^\w\s]|_")
 
 
+class Tokenizer(Protocol):
+    cls: int
+    sep: int
+    mask: int
+    pad: int
+
+    def encode(self, text: str) -> list[int]: ...
+
+
 class WordPieces:
     def __init__(self, vocabulary: Path) -> None:
         self.ids = {
@@ -31,6 +41,7 @@ class WordPieces:
         self.cls = self.ids["[CLS]"]
         self.sep = self.ids["[SEP]"]
         self.mask = self.ids["[MASK]"]
+        self.pad = self.ids["[PAD]"]
         self.word = lru_cache(maxsize=65536)(self._word)
 
     def _word(self, token: str) -> tuple[int, ...]:
@@ -53,6 +64,20 @@ class WordPieces:
 
     def encode(self, text: str) -> list[int]:
         return [piece for token in WORDS.findall(text) for piece in self.word(token)]
+
+
+class ModernTokenizer:
+    def __init__(self, weights: Path) -> None:
+        from transformers import AutoTokenizer
+
+        self.backend = AutoTokenizer.from_pretrained(weights, local_files_only=True)
+        self.cls = self.backend.cls_token_id
+        self.sep = self.backend.sep_token_id
+        self.mask = self.backend.mask_token_id
+        self.pad = self.backend.pad_token_id
+
+    def encode(self, text: str) -> list[int]:
+        return self.backend.encode(text, add_special_tokens=False, verbose=False)
 
 
 def safe_tensors(path: Path) -> dict[str, torch.Tensor]:
@@ -168,6 +193,34 @@ class PriceEncoder(nn.Module):
         return self.head(inputs).squeeze(-1)
 
 
+class ModernPriceEncoder(nn.Module):
+    def __init__(self, weights: Path, dense_dim: int, frozen_layers: int) -> None:
+        super().__init__()
+        from transformers import AutoModel
+
+        self.encoder = AutoModel.from_pretrained(
+            weights, local_files_only=True, attn_implementation="sdpa", reference_compile=False
+        )
+        self.encoder.embeddings.requires_grad_(False)
+        for layer in self.encoder.layers[:frozen_layers]:
+            layer.requires_grad_(False)
+        self.pad_id = self.encoder.config.pad_token_id
+        width = self.encoder.config.hidden_size
+        self.context = nn.Sequential(nn.Linear(dense_dim, 80), nn.LayerNorm(80), nn.GELU())
+        self.head = nn.Sequential(
+            nn.Linear(2 * width + 80, 192),
+            nn.LayerNorm(192),
+            nn.GELU(),
+            nn.Dropout(0.13),
+            nn.Linear(192, 1),
+        )
+
+    def forward(self, ids: torch.Tensor, focus: torch.Tensor, dense: torch.Tensor) -> torch.Tensor:
+        x = self.encoder(input_ids=ids, attention_mask=ids != self.pad_id).last_hidden_state
+        center = x[torch.arange(len(ids), device=ids.device), focus]
+        return self.head(torch.cat((x[:, 0], center, self.context(dense)), dim=-1)).squeeze(-1)
+
+
 @dataclass(frozen=True, slots=True)
 class NeuralData:
     dataset: Dataset
@@ -178,14 +231,14 @@ class NeuralData:
     weight: np.ndarray
 
     @classmethod
-    def build(cls, dataset: Dataset, tokenizer: WordPieces, *, extended: bool = False) -> NeuralData:
+    def build(cls, dataset: Dataset, tokenizer: Tokenizer, *, extended: bool = False) -> NeuralData:
         product_names = ("товар", "автомобиль", "недвижимость", "услуга")
         genre = {
             category: tokenizer.encode(label)
             for category, label in zip(VERTICALS, product_names, strict=True)
         }
         width = 192 if extended else 120
-        ids = np.zeros((len(dataset.candidates), width), dtype=np.int32)
+        ids = np.full((len(dataset.candidates), width), tokenizer.pad, dtype=np.int32)
         lengths = np.empty(len(ids), dtype=np.int32)
         focus = np.empty(len(ids), dtype=np.int64)
         weight = np.ones(len(ids), dtype=np.float32)
@@ -242,6 +295,32 @@ class NeuralData:
             generator.shuffle(batches)
         return batches
 
+    def dialogue_batches(self, rows: np.ndarray, size: int, seed: int) -> list[np.ndarray]:
+        generator = np.random.default_rng(seed)
+        boundaries = np.flatnonzero(np.diff(self.dataset.group[rows])) + 1
+        groups = np.split(rows, boundaries)
+        order = generator.permutation(len(groups))
+        batches = []
+        for bucket in np.array_split(order, max(1, math.ceil(len(order) / 192))):
+            ordered = sorted(
+                (groups[index] for index in bucket), key=lambda group: self.lengths[group].max()
+            )
+            batch = []
+            for group in ordered:
+                if batch and len(batch) + len(group) > size:
+                    batches.append(np.asarray(batch))
+                    batch = []
+                for start in range(0, len(group), size):
+                    chunk = group[start : start + size]
+                    if len(chunk) == size:
+                        batches.append(chunk)
+                    else:
+                        batch.extend(chunk)
+            if batch:
+                batches.append(np.asarray(batch))
+        generator.shuffle(batches)
+        return batches
+
     def tensors(self, rows: np.ndarray, device: torch.device) -> tuple[torch.Tensor, ...]:
         width = min(self.ids.shape[1], math.ceil(self.lengths[rows].max() / 8) * 8)
         return tuple(
@@ -258,34 +337,42 @@ class NeuralData:
 
 @torch.no_grad()
 def predict(
-    model: PriceEncoder, data: NeuralData, rows: np.ndarray, device: torch.device, size: int
+    model: nn.Module, data: NeuralData, rows: np.ndarray, device: torch.device, size: int
 ) -> np.ndarray:
     model.eval()
     output = np.full(len(data.ids), np.nan, dtype=np.float32)
     for batch in data.batches(rows, size):
         ids, focus, dense, _, _ = data.tensors(batch, device)
-        with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+        with torch.autocast(device.type, dtype=precision(model, device), enabled=device.type == "cuda"):
             score = model(ids, focus, dense)
         output[batch] = score.float().sigmoid().cpu().numpy()
     return output
 
 
 def train_epoch(
-    model: PriceEncoder,
+    model: nn.Module,
     data: NeuralData,
     batches: list[np.ndarray],
     device: torch.device,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LambdaLR,
     scaler: torch.amp.GradScaler,
+    pairwise_weight: float = 0.0,
 ) -> float:
     model.train()
     losses = []
     for batch in batches:
         ids, focus, dense, y, weight = data.tensors(batch, device)
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-            loss = F.binary_cross_entropy_with_logits(model(ids, focus, dense), y, weight=weight)
+        with torch.autocast(device.type, dtype=precision(model, device), enabled=device.type == "cuda"):
+            logits = model(ids, focus, dense)
+            loss = F.binary_cross_entropy_with_logits(logits, y, weight=weight)
+            if pairwise_weight:
+                groups = torch.as_tensor(data.dataset.group[batch], device=device)
+                pairs = (groups[:, None] == groups[None, :]) & (y[:, None] > y[None, :])
+                difference = logits.float()[None, :] - logits.float()[:, None]
+                ranking = (F.softplus(difference) * pairs).sum() / pairs.sum().clamp(min=1)
+                loss = loss + pairwise_weight * ranking
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -294,6 +381,16 @@ def train_epoch(
         scheduler.step()
         losses.append(loss.detach())
     return float(torch.stack(losses).mean().item())
+
+
+def precision(model: nn.Module, device: torch.device) -> torch.dtype:
+    if (
+        isinstance(model, ModernPriceEncoder)
+        and device.type == "cuda"
+        and torch.cuda.is_bf16_supported()
+    ):
+        return torch.bfloat16
+    return torch.float16
 
 
 def indices(dataset: Dataset) -> tuple[np.ndarray, np.ndarray]:
@@ -307,7 +404,11 @@ def training(args: argparse.Namespace) -> None:
     torch.set_num_threads(4)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device}", flush=True)
-    tokenizer = WordPieces(args.weights / "vocab.txt")
+    tokenizer = (
+        ModernTokenizer(args.weights)
+        if args.encoder == "modernbert"
+        else WordPieces(args.weights / "vocab.txt")
+    )
     train = NeuralData.build(
         Dataset.from_dialogues(read_dialogues(args.data, "train")),
         tokenizer,
@@ -315,6 +416,16 @@ def training(args: argparse.Namespace) -> None:
     )
     core, calibration = indices(train.dataset)
     train_rows, calibration_rows = train.dataset.rows(core), train.dataset.rows(calibration)
+    reference_scores = None
+    if args.calibration_reference:
+        with np.load(args.calibration_reference / "scores.npz") as reference:
+            reference_scores = reference["calibration"]
+        if (
+            reference_scores.shape != train.dataset.targets.shape
+            or not np.isfinite(reference_scores[calibration_rows]).all()
+        ):
+            raise ValueError("Калибровочные оценки не совпадают с исходной отложенной выборкой")
+        train_rows = np.arange(len(train.ids))
     val = NeuralData.build(
         Dataset.from_dialogues(read_dialogues(args.data, "val")),
         tokenizer,
@@ -323,15 +434,31 @@ def training(args: argparse.Namespace) -> None:
     cal_dialogues = [train.dataset.dialogues[i] for i in calibration]
     val_indices = np.arange(len(val.dataset.dialogues))
     val_rows = np.arange(len(val.ids))
-    model = PriceEncoder(args.weights, train.dense.shape[1]).to(device)
-    encoder = list(model.layers.parameters()) + list(model.norm.parameters())
+    if args.encoder == "modernbert":
+        model = ModernPriceEncoder(args.weights, train.dense.shape[1], args.freeze_layers).to(device)
+        encoder = [parameter for parameter in model.encoder.parameters() if parameter.requires_grad]
+        encoder_lr = 8e-5
+    else:
+        model = PriceEncoder(args.weights, train.dense.shape[1]).to(device)
+        encoder = list(model.layers.parameters()) + list(model.norm.parameters())
+        encoder_lr = 1.7e-4
     head = list(model.context.parameters()) + list(model.head.parameters())
-    parameters = [{"params": encoder, "lr": 1.7e-4}, {"params": head, "lr": 6e-4}]
-    if args.train_embeddings:
+    parameters = [{"params": encoder, "lr": encoder_lr}, {"params": head, "lr": 6e-4}]
+    if args.train_embeddings and isinstance(model, PriceEncoder):
         model.words.weight.requires_grad_(True)
         parameters.append({"params": list(model.words.parameters()), "lr": 3e-5})
     optimizer = torch.optim.AdamW(parameters)
-    steps = math.ceil(len(train_rows) / args.batch) * args.epochs
+    batches_by_epoch = [
+        train.dialogue_batches(train_rows, args.batch, args.seed + epoch)
+        if args.pairwise_weight
+        else train.batches(train_rows, args.batch, args.seed + epoch)
+        for epoch in range(1, args.epochs + 1)
+    ]
+    steps = (
+        sum(len(batches) for batches in batches_by_epoch)
+        if args.pairwise_weight
+        else math.ceil(len(train_rows) / args.batch) * args.epochs
+    )
     warmup = max(1, steps // 12)
 
     def lr_factor(step: int) -> float:
@@ -340,19 +467,29 @@ def training(args: argparse.Namespace) -> None:
         return 0.2 + 0.8 * (1 + math.cos(math.pi * min(1.0, (step - warmup) / (steps - warmup)))) / 2
 
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
-    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
+    scaler = torch.amp.GradScaler(
+        device.type, enabled=device.type == "cuda" and precision(model, device) == torch.float16
+    )
     best_score = -1.0
-    for epoch in range(1, args.epochs + 1):
+    for epoch, batches in enumerate(batches_by_epoch, 1):
         loss = train_epoch(
             model,
             train,
-            train.batches(train_rows, args.batch, args.seed + epoch),
+            batches,
             device,
             optimizer,
             schedule,
             scaler,
+            args.pairwise_weight,
         )
-        cal_scores = predict(model, train, calibration_rows, device, args.batch)
+        if reference_scores is not None and epoch != args.epochs:
+            report(f"epoch_{epoch}", {"loss": loss})
+            continue
+        cal_scores = (
+            reference_scores
+            if reference_scores is not None
+            else predict(model, train, calibration_rows, device, args.batch)
+        )
         best = best_spans(train.dataset, cal_scores, calibration)
         thresholds = calibrate(cal_dialogues, best)
         cal_metrics = metrics(cal_dialogues, choose(cal_dialogues, best, thresholds))
@@ -412,7 +549,11 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--train-embeddings", action="store_true")
+    parser.add_argument("--encoder", choices=("rubert", "modernbert"), default="rubert")
+    parser.add_argument("--freeze-layers", type=int, default=4)
     parser.add_argument("--extended-context", action="store_true")
+    parser.add_argument("--calibration-reference", type=Path)
+    parser.add_argument("--pairwise-weight", type=float, default=0.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     args.artifacts.mkdir(parents=True, exist_ok=True)

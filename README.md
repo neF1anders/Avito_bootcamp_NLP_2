@@ -1,5 +1,91 @@
 # Предложения покупателя в чатах Авито
 
+## Четвёртый раунд
+
+Самописный энкодер читает фрагменты диалога в одном проходе и оценивает суммы совместно с ответом `NONE`. Три слоя внимания обучаются с нуля. Модель видит роли собеседников, начало и конец фрагмента цены и признаки кандидата. Для длинных чатов скрипт в первую очередь сохраняет реплики рядом с суммами.
+
+Во втором запуске я добавил замороженные словарные эмбеддинги RuBERT и обучил модель учитывать вероятности длинного RuBERT на тренировочной части. Слои внимания по-прежнему начинают со случайных весов. Скрипт выбирает эпоху по F1 на калибровочной части `train.csv`.
+
+| Решение | Goods | Transport | Realty | Services | Макро-F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ансамбль второй отправки | 0,934 | 0,928 | 0,872 | 0,750 | 0,871 |
+| Трансформер со случайной инициализацией | 0,910 | 0,907 | 0,792 | 0,587 | 0,799 |
+| Самописный энкодер с эмбеддингами и дистилляцией | 0,907 | 0,898 | 0,823 | 0,602 | 0,808 |
+| Ансамбль с 15% самописной модели после дистилляции | 0,937 | 0,929 | 0,862 | 0,750 | 0,869 |
+
+Сохранил [ответ второго раунда](submissions/v2/answer.csv) с результатом 0,871.
+
+### OpenRouter
+
+Claude Sonnet 4.6 решил 23 из 24 вымышленных задач. Затем я проверил его на 40 чатов из `val.csv`, чьи оценки локальной модели попали в заранее заданный диапазон. Скрипт передавал фиксированные слова о торге, роли и номера вариантов, сохраняя исходные реплики, суммы и идентификаторы локально. Скрипт исключал провайдеров со сбором данных и запрашивал режим, при котором провайдеры не хранят данные запросов.
+
+На этой подвыборке у ансамбля макро-F1 0,426. Sonnet с самостоятельным выбором набрал 0,337, а с подсказкой от ансамбля 0,419. На семи чатах о транспорте Sonnet выбрал верную цену чаще. Полноценный тест гипотезы требует другой выборки. На всём наборе из 40 чатов оснований менять решение нет. [Claude Sonnet 4.6](https://openrouter.ai/anthropic/claude-sonnet-4.6)
+
+В отдельном пилоте на 100 новых спорных чатах Transport Sonnet добавил слишком много цен. F1 на этой подвыборке снизился с 0,466 до 0,416. Если заменить ответы только в этих чатах, макро-F1 на всём `val.csv` меняется с 0,871 до 0,868. Ограничение «менять только уже найденную цену» тоже не помогло. На 33 таких чатах F1 снизился с 0,787 до 0,689.
+
+### Как повторить локальные опыты
+
+```bash
+TORCH_DISABLE_NATIVE_JIT=1 uv run --with torch python dialogue_transformer.py \
+  --artifacts artifacts/scratch --epochs 8
+TORCH_DISABLE_NATIVE_JIT=1 uv run --with torch python dialogue_transformer.py \
+  --artifacts artifacts/scratch-distilled --epochs 6 --lexical-weights pretrained/rubert-tiny2 \
+  --teacher-checkpoint artifacts/rubert-long/checkpoint.pt
+OPENBLAS_NUM_THREADS=1 uv run --locked python scratch_blend.py --artifacts artifacts \
+  --scratch artifacts/scratch --distilled artifacts/scratch-distilled --output artifacts/round4/answer.csv
+```
+
+Синтетическую проверку можно повторить командой `uv run --locked python router_synthetic.py --models anthropic/claude-sonnet-4.6`. Ключ скрипт берёт из переменной `OPENROUTER_API_KEY` или локального `.env`.
+
+## Третий раунд
+
+Второй ответ получил на Stepik макро-F1 0,84623. По вертикалям вышло 0,922 на Goods, 0,910 на Transport, 0,886 на Realty и 0,667 на Services. Это на 0,01895 выше первой отправки.
+
+RuModernBERT-small оценивал те же фрагменты, что и RuBERT. Обучение шло четыре эпохи с замороженными эмбеддингами и первыми четырьмя слоями. Скрипт выбрал чекпойнт по калибровочной части `train.csv`. На RTX 3050 Ti всё заняло 194 секунды. [Карточка и версия весов](https://huggingface.co/deepvk/RuModernBERT-small/tree/cdfe493)
+
+Длинный RuBERT обучил и на полном `train.csv`. Его пороги взял из предыдущего запуска с отложенной частью, чтобы калибровка оставалась независимой. Ещё один RuBERT учился сравнивать пары фрагментов внутри чата. В этом запуске ошибка росла, если неверная сумма получала оценку выше правильной.
+
+Для ансамблей сравнил медиану порогов по 400 повторным выборкам и отдельную оценку уверенности по согласию моделей. Проверил и две модели для целого диалога. Первая сравнивает суммы между собой и с `NONE`. Вторая оценивает, назвал ли покупатель цену.
+
+Во всех опытах пороги определяла отложенная часть `train.csv`.
+
+### Результаты на val.csv
+
+| Решение | Goods | Transport | Realty | Services | Макро-F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ансамбль второй отправки | 0,934 | 0,928 | 0,872 | 0,750 | 0,871 |
+| Медиана порогов по повторным выборкам | 0,934 | 0,928 | 0,867 | 0,750 | 0,870 |
+| Оценка уверенности по согласию моделей | 0,935 | 0,933 | 0,864 | 0,747 | 0,870 |
+| Совместное ранжирование кандидатов и NONE | 0,929 | 0,939 | 0,853 | 0,731 | 0,863 |
+| Признаки всего чата для ответа NONE | 0,926 | 0,933 | 0,856 | 0,700 | 0,854 |
+| RuModernBERT-small | 0,913 | 0,935 | 0,849 | 0,667 | 0,841 |
+| Вес RuModernBERT по длине диалога | 0,938 | 0,932 | 0,868 | 0,733 | 0,868 |
+| Длинный RuBERT на всём train.csv | 0,917 | 0,914 | 0,851 | 0,703 | 0,846 |
+| RuBERT с конкуренцией сумм | 0,905 | 0,931 | 0,863 | 0,627 | 0,831 |
+| Смесь после приведения оценок к общей шкале | 0,937 | 0,925 | 0,871 | 0,731 | 0,866 |
+
+RuModernBERT поднял F1 транспорта с 0,928 до 0,935, но потерял больше всего на услугах. Подбор порогов, отдельная оценка уверенности и добавление новых моделей в смесь не подняли макро-F1 выше 0,871.
+
+### Как повторить
+
+Сначала получите оценки второго раунда в каталоге `artifacts` по командам ниже. Для RuModernBERT скачайте `config.json`, `model.safetensors`, `tokenizer.json`, `tokenizer_config.json` и `special_tokens_map.json` из версии `cdfe493` в `pretrained/rumodernbert-small`. В испытанном окружении PyTorch 2.14.1 потребовалось выключить компиляцию отдельных CUDA-операций, поскольку в системе не было заголовков Python.
+
+```bash
+TORCH_DISABLE_NATIVE_JIT=1 uv run --with torch --with 'transformers==4.57.1' \
+  python transformer.py --encoder modernbert --weights pretrained/rumodernbert-small \
+  --artifacts artifacts/modern --extended-context --batch 32 --epochs 4 \
+  --output artifacts/modern.csv
+uv run --with torch python transformer.py --weights pretrained/rubert-tiny2 \
+  --artifacts artifacts/refit --calibration-reference artifacts/rubert-long \
+  --extended-context --batch 48 --epochs 3 --output artifacts/refit.csv
+uv run --with torch python transformer.py --weights pretrained/rubert-tiny2 \
+  --artifacts artifacts/pair --extended-context --pairwise-weight 0.35 --batch 56 \
+  --epochs 4 --output artifacts/pair.csv
+OPENBLAS_NUM_THREADS=1 uv run --locked python refine.py --artifacts artifacts \
+  --modern artifacts/modern --refit artifacts/refit --pair artifacts/pair \
+  --dialogue-intent --output artifacts/round3/answer.csv
+```
+
 ## Второй раунд
 
 Первый ответ получил на Stepik макро-F1 0,82728. По вертикалям вышло 0,906 на Goods, 0,874 на Realty, 0,621 на Services и 0,908 на Transport.
