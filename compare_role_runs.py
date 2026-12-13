@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 
 from extract_prices import NONE, VERTICALS, Dialogue, metrics, read_dialogues
-from refine import ROUND_TWO_WEIGHTS, load_splits, mix, neural_scores
-from solve import SEED, best_spans, calibrate, choose, report
+from refine import ROUND_TWO_WEIGHTS, Split, load_splits, mix, neural_scores
+from solve import SEED, Dataset, best_spans, calibrate, choose, report, save
 
 
 def read_prices(path: Path, dialogues: list[Dialogue]) -> list[str]:
@@ -76,9 +76,31 @@ def compare_trials(path: Path, val: list[Dialogue]) -> dict:
     return result
 
 
-def compare_blends(data: Path, artifacts: Path, runs: Path) -> None:
+def export_submission(
+    destination: Path, name: str, test: Dataset, scores: np.ndarray, thresholds: dict[str, float]
+) -> None:
+    if scores.shape != (len(test.candidates),) or not np.isfinite(scores).all():
+        raise ValueError(f"Некорректные оценки на test.csv для {name}")
+    path = destination / name / "answer.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    winners = best_spans(test, scores, np.arange(len(test.dialogues)))
+    prices = choose(test.dialogues, winners, thresholds)
+    save(path, test.dialogues, prices)
+    report(
+        "submission", {"variant": name, "rows": len(prices), "prices": sum(p != NONE for p in prices)}
+    )
+
+
+def export_trials(runs: Path, output: Path, test: Dataset) -> None:
+    records = json.loads((runs / "results.json").read_text(encoding="utf-8"))
+    for seed, variants in records.items():
+        scores = np.load(runs / seed / "roles" / "test-scores.npy")
+        export_submission(output, f"roles-{seed}", test, scores, variants["roles"]["thresholds"])
+
+
+def compare_blends(data: Path, artifacts: Path, runs: Path, output: Path | None) -> Split:
     config = argparse.Namespace(data=data, artifacts=artifacts, modern=None, refit=None, pair=None)
-    splits = load_splits(config)[:2]
+    calibration, validation, test = load_splits(config)
     if not (runs / str(SEED)).is_dir():
         raise ValueError("Сравнение с ансамблем требует исходного разбиения 2761")
     for name, weights in {
@@ -93,7 +115,7 @@ def compare_blends(data: Path, artifacts: Path, runs: Path) -> None:
         elif name.startswith("blend_"):
             auxiliary = neural_scores(runs / str(SEED) / "roles")
         predictions = []
-        for i, split in enumerate(splits):
+        for i, split in enumerate((calibration, validation)):
             scores = split.scores
             if name.startswith("replace_"):
                 scores = (*scores[:-1], auxiliary[i])
@@ -101,11 +123,15 @@ def compare_blends(data: Path, artifacts: Path, runs: Path) -> None:
                 scores = (*scores, auxiliary[i])
             probabilities = mix(scores, weights)
             predictions.append(best_spans(split.dataset, probabilities, split.indices))
-        threshold = calibrate(splits[0].dialogues, predictions[0])
-        val_predictions = choose(splits[1].dialogues, predictions[1], threshold)
+        threshold = calibrate(calibration.dialogues, predictions[0])
+        val_predictions = choose(validation.dialogues, predictions[1], threshold)
         report(
-            "ensemble", {"variant": name, "validation": metrics(splits[1].dialogues, val_predictions)}
+            "ensemble", {"variant": name, "validation": metrics(validation.dialogues, val_predictions)}
         )
+        if output and name == "blend_long_roles_15":
+            scores = mix((*test.scores, auxiliary[2]), weights)
+            export_submission(output, "roles-blend-15", test.dataset, scores, threshold)
+    return test
 
 
 def main() -> None:
@@ -113,10 +139,16 @@ def main() -> None:
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--data", type=Path, default=Path("Данные_для_кандидатов.zip"))
     parser.add_argument("--ensemble-artifacts", type=Path)
+    parser.add_argument("--submissions", type=Path)
     args = parser.parse_args()
     compare_trials(args.runs, read_dialogues(args.data, "val"))
+    test = None
     if args.ensemble_artifacts:
-        compare_blends(args.data, args.ensemble_artifacts, args.runs)
+        test = compare_blends(args.data, args.ensemble_artifacts, args.runs, args.submissions).dataset
+    if args.submissions:
+        if test is None:
+            test = Dataset.from_dialogues(read_dialogues(args.data, "test"))
+        export_trials(args.runs, args.submissions, test)
 
 
 if __name__ == "__main__":

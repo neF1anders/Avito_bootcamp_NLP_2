@@ -6854,5 +6854,49 @@
         }
       ]
     }
+  },
+  "role_submission_candidates": {
+    "roles-blend-15": {
+      "path": "submissions/roles-blend-15/answer.csv",
+      "validation": {
+        "Goods": 0.9369085173501577,
+        "Realty": 0.8766233766233766,
+        "Services": 0.7368421052631579,
+        "Transport": 0.9315068493150684,
+        "macro": 0.8704702121379402
+      },
+      "rows": 3349,
+      "prices": 1198,
+      "changed_from_v2": 15,
+      "sha256": "9e4a25f884939cefe437af3e2e789df67d6ef7f387058e61ac2f01836cb76022"
+    },
+    "roles-6187": {
+      "path": "submissions/roles-6187/answer.csv",
+      "validation": {
+        "macro": 0.8480597746806765,
+        "Goods": 0.9085173501577287,
+        "Transport": 0.923282188125417,
+        "Realty": 0.8461538461538461,
+        "Services": 0.7142857142857143
+      },
+      "rows": 3349,
+      "prices": 1225,
+      "changed_from_v2": 121,
+      "sha256": "03fd8a3fdf1be36b61e5688b27fb21f815f5a1d1f4032b84976f15d5142077f8"
+    },
+    "roles-2761": {
+      "path": "submissions/roles-2761/answer.csv",
+      "validation": {
+        "macro": 0.8413220558414323,
+        "Goods": 0.9067930489731437,
+        "Transport": 0.9172413793103448,
+        "Realty": 0.86084142394822,
+        "Services": 0.6804123711340206
+      },
+      "rows": 3349,
+      "prices": 1199,
+      "changed_from_v2": 84,
+      "sha256": "ac7a36023d8e10fffcc05b05a51a003ab481871b9f00d3ef1b44616bbdfd6205"
+    }
   }
 }

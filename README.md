@@ -21,6 +21,16 @@
 
 Для Stepik оставил прежний файл.
 
+### Файлы для проверки на Stepik
+
+| Вариант | Макро-F1 на val.csv | F1 Services |
+| --- | ---: | ---: |
+| [Ансамбль второго раунда с 15% модели с ролями](submissions/roles-blend-15/answer.csv) | 0,87047 | 0,73684 |
+| [RuBERT с ролями, разбиение 6187](submissions/roles-6187/answer.csv) | 0,84806 | 0,71429 |
+| [RuBERT с ролями, разбиение 2761](submissions/roles-2761/answer.csv) | 0,84132 | 0,68041 |
+
+У всех файлов одинаковый формат и по 3 349 строк предсказаний. Локально сильнее всего смесь с весом 15%. Текущий [ответ второго раунда](submissions/v2/answer.csv) набрал 0,87091 на той же выборке.
+
 ### Как повторить
 
 ```bash
@@ -28,7 +38,7 @@ TORCH_DISABLE_NATIVE_JIT=1 uv run --with torch python amount_roles_experiment.py
   --weights pretrained/rubert-tiny2 --annotations experiments/amount_roles.csv \
   --artifacts artifacts/amount-roles --seeds 2761 6187 --epochs 3 --batch 48 --strength 0.30
 OPENBLAS_NUM_THREADS=1 uv run --locked python compare_role_runs.py \
-  --runs artifacts/amount-roles --ensemble-artifacts artifacts
+  --runs artifacts/amount-roles --ensemble-artifacts artifacts --submissions submissions
 ```
 
 В [журнале экспериментов](experiments/results.json) собраны числовые результаты из сохранившихся локальных логов, включая варианты, которые уступили базовой модели. Там также есть две оценки Stepik, контрольные суммы архива и весов и состав лучшего ансамбля. Для его воспроизведения используйте команды второго раунда ниже. Готовый файл лежит в [submissions/v2/answer.csv](submissions/v2/answer.csv).
