@@ -178,7 +178,7 @@ class PriceEncoder(nn.Module):
             nn.Linear(192, 1),
         )
 
-    def forward(self, ids: torch.Tensor, focus: torch.Tensor, dense: torch.Tensor) -> torch.Tensor:
+    def encode(self, ids: torch.Tensor, focus: torch.Tensor) -> torch.Tensor:
         x = (
             self.words(ids)
             + self.positions(torch.arange(ids.shape[1], device=ids.device))
@@ -189,7 +189,10 @@ class PriceEncoder(nn.Module):
         for layer in self.layers:
             x = layer(x, mask)
         center = x[torch.arange(len(ids), device=ids.device), focus]
-        inputs = torch.cat((x[:, 0], center, self.context(dense)), dim=-1)
+        return torch.cat((x[:, 0], center), dim=-1)
+
+    def forward(self, ids: torch.Tensor, focus: torch.Tensor, dense: torch.Tensor) -> torch.Tensor:
+        inputs = torch.cat((self.encode(ids, focus), self.context(dense)), dim=-1)
         return self.head(inputs).squeeze(-1)
 
 
