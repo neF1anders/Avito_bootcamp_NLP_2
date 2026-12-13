@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.ruff_cache/
+data/
+*.log
+Данные_для_кандидатов.zip
