@@ -4,3 +4,8 @@ __pycache__/
 data/
 *.log
 Данные_для_кандидатов.zip
+.env
+.env.*
+artifacts/
+pretrained/
+submissions/**/validation-*.csv

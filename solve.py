@@ -49,7 +49,7 @@ class Dataset:
     strata: np.ndarray
 
     @classmethod
-    def from_dialogues(cls, dialogues: list[Dialogue]) -> Dataset:
+    def from_dialogues(cls, dialogues: list[Dialogue], *, contextual: bool = False) -> Dataset:
         spans, candidates, dense, targets, groups, counts = [], [], [], [], [], []
 
         def dictionaries():
@@ -57,7 +57,7 @@ class Dataset:
                 extracted = extract_candidates(dialogue)
                 counts.append(len(extracted))
                 for candidate, (numbers, words) in zip(
-                    extracted, feature_rows(dialogue, extracted), strict=True
+                    extracted, feature_rows(dialogue, extracted, contextual=contextual), strict=True
                 ):
                     span = candidate.span(dialogue.messages[candidate.message].text)
                     candidates.append(candidate)

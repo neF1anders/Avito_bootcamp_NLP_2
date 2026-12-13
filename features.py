@@ -4,6 +4,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
+from itertools import pairwise
 
 from extract_prices import (
     GREETING,
@@ -53,6 +54,20 @@ TOKEN_SHAPE = re.compile(r"\d+")
 SPACE_RUN = re.compile(r"\s+")
 SELLER_PRICE = re.compile(r"\d+(?:[., ]\d+)*")
 PUNCTUATION = re.compile(r"[\s,.!?()❓…:;]+")
+INTENTS = {
+    "budget": r"бюджет|располага|потолок|максимум|сумма на руках|заплат|потян",
+    "offer": r"(?:могу|готов|давайте|давай|смогу).{0,35}(?:взять|забра|куп|заплат)|отдад|договор",
+    "seller_role": r"продам|хочу продать|не нужен|выкупите|выкупить|купите у|могу отдать|возьмете|возьмёте",
+    "other_quote": r"(?:где-то|в другом|в другом месте|мне|мне тут|нам|уже).{0,50}(?:предложи|назва|наш[её]л|купил|заказа)",
+    "rejection": r"дорого|не потян|не устро|не подходит|нет возможности|отказ|за такие деньги",
+    "quantity": r"\b(?:шт(?:ук[аи]?)?|тираж|штук|экземпляр\w*|слайд\w*|карточк\w*|копи[ийя])\b",
+    "units": r"\b(?:кг|км|мм|см|мл|м²|кв\.?|час\w*|сутк\w*|минут\w*|дней|метр\w*)\b",
+    "service": r"цен[ауе]|стоимост|тариф|ценник|ремонт|изготов|работ[аыуе]|материал|покрыт|достав|установ|консульт",
+    "offer_reply": r"соглас|договорились|за столько|за такую сумму|не смогу|не возьм|маловато|без торга",
+}
+INTENT_PATTERNS = {name: re.compile(pattern) for name, pattern in INTENTS.items()}
+CLAUSE_BOUNDARY = re.compile(r"(?<!\d)[.!?;\n]|[.!?;\n](?!\d)")
+QUANTITY_SUFFIX = re.compile(r"^[\s.)]*(?:шт|штук|мл|кг|км|мм|см|карточ[ке]|экземпляр|слайд)(?:\b|[.])")
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +249,78 @@ def dense_features(
 
 
 def feature_rows(
-    dialogue: Dialogue, candidates: list[Candidate]
+    dialogue: Dialogue, candidates: list[Candidate], *, contextual: bool = False
 ) -> list[tuple[list[float], dict[str, float]]]:
     texts = [mask_placeholders(message.text).lower() for message in dialogue.messages]
-    return dense_features(dialogue, candidates, texts)
+    features = dense_features(dialogue, candidates, texts)
+    if not contextual or not candidates:
+        return features
+    for (flags, terms), (numbers, words) in zip(
+        conversation_features(dialogue, candidates, texts), features, strict=True
+    ):
+        numbers.extend(flags)
+        words.update(terms)
+    return features
+
+
+def neighboring_sellers(dialogue: Dialogue, texts: list[str]) -> tuple[list[str], list[str]]:
+    def closest(reverse: bool) -> list[str]:
+        last = ""
+        neighbors = [""] * len(texts)
+        order = range(len(texts) - 1, -1, -1) if reverse else range(len(texts))
+        for index in order:
+            neighbors[index] = last
+            if dialogue.messages[index].side and texts[index].strip():
+                last = texts[index][:420]
+        return neighbors
+
+    return closest(False), closest(True)
+
+
+def conversation_features(
+    dialogue: Dialogue, candidates: list[Candidate], texts: list[str]
+) -> list[tuple[list[float], dict[str, float]]]:
+    previous, following = neighboring_sellers(dialogue, texts)
+    opening = " ".join(
+        text[:250]
+        for message, text in zip(dialogue.messages[:4], texts[:4], strict=True)
+        if not message.side
+    )
+    result = []
+    for c in candidates:
+        current = texts[c.message]
+        left = CLAUSE_BOUNDARY.split(current[max(0, c.start - 160) : c.start])[-1]
+        right = CLAUSE_BOUNDARY.split(current[c.end : c.end + 160])[0]
+        span = c.span(current)
+        previous_text, following_text = previous[c.message], following[c.message]
+        sections = {
+            "clause": left + " amount " + right,
+            "opening": opening,
+            "previous_seller": previous_text,
+            "following_seller": following_text,
+        }
+        sparse = {}
+        dense = [
+            len(left),
+            len(right),
+            len(previous_text),
+            len(following_text),
+            float(bool(QUANTITY_SUFFIX.match(current[c.outer_end :]))),
+            float(bool(QUANTITY_SUFFIX.match(right))),
+            float(bool(span and re.search(r"(?<!\d)" + re.escape(span) + r"(?!\d)", previous_text))),
+            float(bool(span and re.search(r"(?<!\d)" + re.escape(span) + r"(?!\d)", following_text))),
+        ]
+        for source, text in sections.items():
+            for name, pattern in INTENT_PATTERNS.items():
+                hit = bool(pattern.search(text))
+                dense.append(float(hit))
+                if hit:
+                    sparse[f"{source}_intent={name}"] = 1.0
+                    sparse[f"{dialogue.vertical}_{source}_intent={name}"] = 1.0
+            words = TOKEN.findall(normalized(text))
+            for word in words:
+                sparse[f"{source}_term={word}"] = 1.0
+            for before, after in pairwise(words):
+                sparse[f"{source}_pair={before} {after}"] = 1.0
+        result.append((dense, sparse))
+    return result
